@@ -6,6 +6,14 @@ usage-dashboard.env
 
 # history database (DATA_DIR) and its WAL files
 data/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 
 # dependencies / build
 node_modules/
