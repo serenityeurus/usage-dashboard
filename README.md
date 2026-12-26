@@ -3,7 +3,7 @@
 A self-hosted dashboard for usage and spend across AI and API providers. It currently tracks **Claude**, **Brave Search** and **SearXNG** (self-hosted search).
 The main page starts with an **All platforms** tile (combined spend, tokens, searches and messages), followed by one tile per provider. Every tile shows **today**, **the last 7 days** and **all time**. Click a tile to open its breakdown. **Refresh** re-reads every source on the server; the server also re-reads them on its own every 5 minutes (configurable), and an open tab follows along. The Claude tile shows how much of your plan's 5-hour session and weekly limits you have used: Claude Code's own **official** `/usage` percentages when the status line has captured them, otherwise an **estimate**.
 
-- Stack: Node 22 with no runtime dependencies (`node:http` plus `node:test`) and a vanilla JS/SVG frontend.
+- Stack: Node 26 with no runtime dependencies (`node:http` plus `node:test`) and a vanilla JS/SVG frontend.
 - Runs in Docker as a non-root user with a read-only root filesystem, read-only data mounts and a healthcheck.
 
 ## Quick start

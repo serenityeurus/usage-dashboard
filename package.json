@@ -5,7 +5,7 @@
   "description": "Self-hosted usage and spend dashboard for Claude, Brave Search and SearXNG",
   "type": "module",
   "engines": {
-    "node": ">=22"
+    "node": ">=26"
   },
   "scripts": {
     "start": "node src/server.js",
