@@ -104,6 +104,17 @@ export function loadClaudeQuotaConfig(environment = {}) {
   };
 }
 
+// USAGE_DASHBOARD_DB_PATH: the SQLite history file. Default <repo>/data/usage-dashboard.db
+// (compose sets /data/history/usage-dashboard.db on the DATA_DIR mount);
+// "off" (or "none", "false") disables history.
+export const DefaultHistoryDbPath = path.join(RepoRoot, 'data', 'usage-dashboard.db');
+export function historyDbPathFromEnv(environment = {}) {
+  const rawValue = String(environment.USAGE_DASHBOARD_DB_PATH ?? '').trim();
+  if (rawValue === '') return DefaultHistoryDbPath;
+  if (['off', 'none', 'false', '0'].includes(rawValue.toLowerCase())) return null;
+  return path.resolve(rawValue);
+}
+
 export function loadConfig(environment = process.env) {
   const rawTimeZone = environment.DASHBOARD_TIME_ZONE || environment.TZ || DefaultTimeZone;
   // POSIX allows a leading ":" (TZ=:America/Detroit) meaning "implementation-defined
@@ -156,6 +167,7 @@ export function loadConfig(environment = process.env) {
     searxngBaseUrl,
     searxngTimeoutSeconds: numberFromEnv(environment, 'SEARXNG_TIMEOUT_SECONDS', 5),
     autoRefreshSeconds: autoRefreshSecondsFromEnv(environment),
+    historyDbPath: historyDbPathFromEnv(environment),
     claudeQuota: { ...loadClaudeQuotaConfig(environment), statuslineStateFile: environment.USAGE_DASHBOARD_STATE_FILE || defaultStatuslineStateFile(environment) },
   };
 }

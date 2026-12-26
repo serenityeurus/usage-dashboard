@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.js';
 import { createDashboardState } from './dashboard-state.js';
+import { openHistoryStore } from './history-store.js';
 import { checkRequest, createHostPolicy } from './http-guard.js';
 import { createBraveProvider } from './providers/brave/index.js';
 import { createClaudeProvider } from './providers/claude/index.js';
@@ -27,7 +28,8 @@ environment variables (see usage-dashboard.example.env):
   SEARXNG_BASE_URL, SEARXNG_TIMEOUT_SECONDS,
   AUTO_REFRESH_SECONDS (default 300, 0 disables; auto refreshes never probe Brave),
   CLAUDE_QUOTA_METRIC, CLAUDE_SESSION_LIMIT_USD, CLAUDE_WEEKLY_LIMIT_USD,
-  CLAUDE_SESSION_LIMIT_TOKENS, CLAUDE_WEEKLY_LIMIT_TOKENS, CLAUDE_WEEKLY_RESET
+  CLAUDE_SESSION_LIMIT_TOKENS, CLAUDE_WEEKLY_LIMIT_TOKENS, CLAUDE_WEEKLY_RESET,
+  USAGE_DASHBOARD_DB_PATH (SQLite history; default ./data/usage-dashboard.db, "off" disables)
 
 Endpoints:
   GET  /healthz                 liveness + last refresh time
@@ -69,10 +71,16 @@ function summaryView(snapshot, autoRefreshSeconds) {
     timeZone: snapshot.timeZone,
     range: snapshot.range,
     total: snapshot.total?.summary ?? null,
+    history: snapshot.history ?? null,
     providers: Object.values(snapshot.providers).map((entry) => ({
       ...entry.summary, ok: entry.ok, error: entry.error, stale: entry.stale,
     })),
   };
+}
+
+function historyHealth(status) {
+  if (!status) return null;
+  return { enabled: status.enabled, ok: status.ok, lastWriteAt: status.lastWriteAt ?? null, lastError: status.lastError ?? null };
 }
 
 class BadRequestError extends Error {}
@@ -163,7 +171,12 @@ export function createRequestHandler({
       if (url.pathname === '/healthz') {
         if (!isRead) return methodNotAllowed('GET, HEAD');
         sendJson(response, 200, {
-          status: 'ok', startedAt: startedAt.toISOString(), refreshedAt: dashboardState.getRefreshedAt(), refreshing: dashboardState.isRefreshing(),
+          status: 'ok',
+          startedAt: startedAt.toISOString(),
+          refreshedAt: dashboardState.getRefreshedAt(),
+          refreshing: dashboardState.isRefreshing(),
+          // Degraded history never fails the health check (a restart would not fix a full disk); it is reported here and in the UI.
+          history: historyHealth(dashboardState.getHistoryStatus?.()),
         });
         return;
       }
@@ -250,7 +263,25 @@ async function main() {
     }),
     createOtherWebSearchProvider({ timeZone: config.timeZone, attributionOptions }),
   ];
-  const dashboardState = createDashboardState({ providers, transcriptScanner, timeZone: config.timeZone });
+  // History is best effort at startup: a missing or read-only mount logs an
+  // error and shows a warning in the UI, but the live dashboard still runs.
+  let historyStore = null;
+  let historyError = null;
+  if (config.historyDbPath) {
+    try {
+      historyStore = openHistoryStore({ dbPath: config.historyDbPath });
+      const counts = historyStore.status().counts;
+      console.log(`history db ${config.historyDbPath}: ${counts.usageRecords} usage records, ${counts.webSearchCalls} searches, ${counts.dailyRows} daily rows`);
+    } catch (error) {
+      historyError = `cannot open ${config.historyDbPath}: ${error.message}`;
+      console.error(`history db disabled: ${historyError}`);
+    }
+  } else {
+    console.log('history db disabled (USAGE_DASHBOARD_DB_PATH=off)');
+  }
+  const dashboardState = createDashboardState({
+    providers, transcriptScanner, timeZone: config.timeZone, historyStore, historyError,
+  });
   const hostPolicy = createHostPolicy({ extraHosts: config.allowedHosts, ports: [config.port, config.hostPort] });
   const server = http.createServer(createRequestHandler({
     dashboardState, publicDir: config.publicDir, hostPolicy, autoRefreshSeconds: config.autoRefreshSeconds,
@@ -271,7 +302,10 @@ async function main() {
   const shutdown = (signal) => {
     console.log(`${signal} received, shutting down`);
     autoRefresh.stop();
-    server.close(() => process.exit(0));
+    server.close(() => {
+      historyStore?.close(); // checkpoints the WAL
+      process.exit(0);
+    });
     setTimeout(() => process.exit(0), 3000).unref();
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));

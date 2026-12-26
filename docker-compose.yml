@@ -14,6 +14,8 @@ services:
       PRICING_FILE: /app/config/pricing.json
       # Claude Code /usage capture written by scripts/claude-statusline.mjs.
       USAGE_DASHBOARD_STATE_FILE: /data/claude-state/rate-limits.json
+      # SQLite history on the writable DATA_DIR mount (the only writable path).
+      USAGE_DASHBOARD_DB_PATH: /data/history/usage-dashboard.db
       # The browser's Host header carries the host-side port; the Host allowlist needs it.
       HOST_PORT: "${HOST_PORT:-8787}"
       # SearXNG runs on the host; host.docker.internal reaches it from the container.
@@ -29,6 +31,11 @@ services:
       # rename, which a single-file bind mount would not see. Create it first
       # (the installer does) so Docker does not create it root-owned.
       - "${CLAUDE_STATE_DIR:-${HOME}/.claude/usage-dashboard}:/data/claude-state:ro"
+      # History database (read-write). A directory, not the file: SQLite also
+      # creates -wal/-shm files next to it. Create it first (mkdir -p data).
+      # Do not open the live DB from the host while the container runs; use
+      # scripts/backup-db.mjs (see README, "Backup and restore").
+      - "${DATA_DIR:-./data}:/data/history"
       # Pricing is mounted so edits apply on the next Refresh without a rebuild.
       - ./config/pricing.json:/app/config/pricing.json:ro
     read_only: true

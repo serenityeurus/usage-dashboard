@@ -1,7 +1,7 @@
 // SearXNG provider adapter: self-hosted, key-free web_search backend.
 // Spend is always $0 (actual); the tile shows search volume and instance health.
 import { activeProviderMetrics, resolveActiveWebSearchProvider, selectCallsForProvider } from '../../web-search-attribution.js';
-import { aggregateWebSearchCalls, searchTimeSeries } from '../../web-search-history.js';
+import { aggregateWebSearchCalls, searchDailyRollups, searchTimeSeries } from '../../web-search-history.js';
 import { checkSearxngHealth } from './health.js';
 
 export function createSearxngProvider({ baseUrl, timeZone, fetchImpl, timeoutSeconds = 5, webSearchProvider = null, attributionOptions = {} }) {
@@ -42,6 +42,7 @@ export function createSearxngProvider({ baseUrl, timeZone, fetchImpl, timeoutSec
           warnings,
         },
         timeSeries: searchTimeSeries(history),
+        history: { rollups: searchDailyRollups(calls, { timeZone, costPer1k: 0 }) },
         detail: {
           costLabel: 'Spend (self-hosted, free)',
           costNote: 'SearXNG is self-hosted and key-free, so searches cost $0. Counts are OpenClaw web_search calls '

@@ -2,6 +2,7 @@
 const appRoot = document.getElementById('app');
 const refreshButton = document.getElementById('refresh-button');
 const refreshedAtLabel = document.getElementById('refreshed-at');
+const historyLabel = document.getElementById('history-label');
 const todayLabel = document.getElementById('today-label');
 const autoRefreshLabel = document.getElementById('auto-refresh-label');
 
@@ -53,6 +54,22 @@ function setRefreshedAt(refreshedAt, durationMs) {
 
 function formatInterval(seconds) {
   return seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
+}
+
+// /api/summary carries the history database status (src/history-store.js).
+function setHistory(history) {
+  if (!history) return;
+  historyLabel.classList.toggle('error', history.ok === false);
+  if (!history.enabled) {
+    historyLabel.textContent = history.lastError ? '· history DB unavailable' : '· history off';
+    historyLabel.title = history.lastError || 'USAGE_DASHBOARD_DB_PATH=off';
+    return;
+  }
+  const records = history.counts?.usageRecords ?? 0;
+  historyLabel.textContent = history.ok ? `· history: ${formatInteger(records)} records` : '· history DB error';
+  historyLabel.title = history.ok
+    ? `SQLite history at ${history.path} (schema v${history.schemaVersion}); last write ${history.lastWriteAt ? formatDateTime(history.lastWriteAt) : '—'}`
+    : history.lastError;
 }
 
 // Every API payload carries refreshedAt, timeZone and autoRefreshSeconds.
@@ -234,6 +251,7 @@ function renderTiles(summary) {
   noteServerState(summary);
   setRefreshedAt(summary.refreshedAt, summary.durationMs);
   setToday(summary.range, summary.timeZone);
+  setHistory(summary.history);
   if (!summary.providers.length) {
     appRoot.innerHTML = '<p class="muted">Collecting data… this page will update shortly.</p>';
     setTimeout(route, 1500);

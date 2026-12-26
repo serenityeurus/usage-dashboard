@@ -21,10 +21,17 @@
 // windows computed against an old "now". The stored snapshot keeps only the
 // raw summaries and time series; the derivation is a few hundred additions.
 // detail:  provider-specific breakdown rendered by the provider's UI view.
+// history (optional): { rollups: [daily_usage rows], quotaSnapshots: [...] }
+//   persisted by the history store (src/history-store.js) when one is
+//   configured. With a store, context.getTranscripts() returns live records
+//   merged with stored ones the live sources no longer have, so every
+//   provider's numbers include history without knowing about the database.
 import { computeTotal } from './total.js';
 import { computeWindows } from './windows.js';
 
-export function createDashboardState({ providers, transcriptScanner, clock = () => new Date(), timeZone = 'UTC' }) {
+export function createDashboardState({
+  providers, transcriptScanner, clock = () => new Date(), timeZone = 'UTC', historyStore = null, historyError = null, logger = console,
+}) {
   let snapshot = { refreshedAt: null, durationMs: null, providers: {} };
   let refreshInFlight = null;
 
@@ -37,15 +44,25 @@ export function createDashboardState({ providers, transcriptScanner, clock = () 
       reason,
       probes,
       getTranscripts: () => {
-        transcriptsPromise ||= transcriptScanner.scan();
+        transcriptsPromise ||= transcriptScanner.scan()
+          .then((live) => {
+            if (!historyStore) return live;
+            try {
+              return historyStore.ingestTranscripts(live);
+            } catch (error) {
+              // Defensive: history must never take the live numbers down with it.
+              logger.error?.('history merge failed; showing live data only', error);
+              return live;
+            }
+          });
         return transcriptsPromise;
       },
     };
 
     const results = await Promise.all(providers.map(async (provider) => {
       try {
-        const { summary, detail, timeSeries = null } = await provider.collect(context);
-        return [provider.id, { ok: true, summary, detail, timeSeries }];
+        const { summary, detail, timeSeries = null, history = null } = await provider.collect(context);
+        return [provider.id, { ok: true, summary, detail, timeSeries, history }];
       } catch (error) {
         // One broken provider must not take down the dashboard.
         const previous = snapshot.providers[provider.id];
@@ -60,14 +77,49 @@ export function createDashboardState({ providers, transcriptScanner, clock = () 
       }
     }));
 
+    if (historyStore) {
+      try {
+        await persistHistory(results, { now, reason, startedAt, transcriptsPromise });
+      } catch (error) {
+        logger.error?.('history persistence failed', error); // the store records its own errors; this is a bug guard
+      }
+    }
+
     snapshot = {
       refreshedAt: now.toISOString(),
       refreshReason: reason,
       durationMs: Date.now() - startedAt,
       timeZone,
-      providers: Object.fromEntries(results),
+      // The history payload (rollup rows) is only needed for persistence.
+      providers: Object.fromEntries(results.map(([providerId, { history, ...entry }]) => [providerId, entry])),
     };
     return currentView();
+  }
+
+  // Writes each successful provider's rollups and quota snapshots. A failed
+  // provider keeps its stored rows: stale data must not replace history.
+  async function persistHistory(results, { now, reason, startedAt, transcriptsPromise }) {
+    let rowsWritten = 0;
+    for (const [providerId, entry] of results) {
+      if (!entry.ok || !entry.history) continue;
+      if (Array.isArray(entry.history.rollups)) rowsWritten += historyStore.writeRollups(providerId, entry.history.rollups, { timeZone });
+      if (Array.isArray(entry.history.quotaSnapshots)) rowsWritten += historyStore.recordQuotaSnapshots(entry.history.quotaSnapshots);
+    }
+    const transcripts = transcriptsPromise ? await transcriptsPromise.catch(() => null) : null;
+    const history = transcripts?.stats?.history;
+    historyStore.recordRefreshRun({
+      startedAt: now.toISOString(),
+      reason,
+      durationMs: Date.now() - startedAt,
+      history,
+      rowsWritten: rowsWritten + (history?.rowsWritten || 0),
+      error: historyStore.status().lastError,
+    });
+  }
+
+  function historyStatus() {
+    if (historyStore) return historyStore.status();
+    return { enabled: false, ok: !historyError, lastError: historyError };
   }
 
   // The snapshot as of now: windows and total recomputed against clock().
@@ -85,7 +137,7 @@ export function createDashboardState({ providers, transcriptScanner, clock = () 
       total.summary.range = range;
     }
     return {
-      ...snapshot, timeZone, range, providers: providerEntries, total,
+      ...snapshot, timeZone, range, providers: providerEntries, total, history: historyStatus(),
     };
   }
 
@@ -109,6 +161,7 @@ export function createDashboardState({ providers, transcriptScanner, clock = () 
     },
     getSnapshot: currentView,
     getRefreshedAt: () => snapshot.refreshedAt, // cheap: /healthz does not need windows
+    getHistoryStatus: historyStatus,
     isRefreshing: () => Boolean(refreshInFlight),
     providerIds: () => providers.map((provider) => provider.id),
   };

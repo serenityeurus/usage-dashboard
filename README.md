@@ -3,14 +3,17 @@
 A self-hosted dashboard for usage and spend across AI and API providers. It currently tracks **Claude**, **Brave Search** and **SearXNG** (self-hosted search).
 The main page starts with an **All platforms** tile (combined spend, tokens, searches and messages), followed by one tile per provider. Every tile shows **today**, **the last 7 days** and **all time**. Click a tile to open its breakdown. **Refresh** re-reads every source on the server; the server also re-reads them on its own every 5 minutes (configurable), and an open tab follows along. The Claude tile shows how much of your plan's 5-hour session and weekly limits you have used: Claude Code's own **official** `/usage` percentages when the status line has captured them, otherwise an **estimate**.
 
-- Stack: Node 26 with no runtime dependencies (`node:http` plus `node:test`) and a vanilla JS/SVG frontend.
-- Runs in Docker as a non-root user with a read-only root filesystem, read-only data mounts and a healthcheck.
+History is kept in a local SQLite database, so the numbers survive Claude Code deleting old transcripts, and the file can be backed up (see [History database](#history-database) and [Backup and restore](#backup-and-restore)).
+
+- Stack: Node 26 with no runtime dependencies (`node:http`, `node:sqlite` and `node:test`) and a vanilla JS/SVG frontend.
+- Runs in Docker as a non-root user with a read-only root filesystem, read-only source mounts, one writable mount for the history database, and a healthcheck.
 
 ## Quick start
 
 ```sh
 cp usage-dashboard.example.env usage-dashboard.env   # then fill in values
 ln -s usage-dashboard.env .env                       # compose reads HOST_PORT/BIND_ADDRESS from .env
+mkdir -p data && chmod 700 data                      # history database (DATA_DIR), before the first compose up
 docker compose up -d --build
 open http://127.0.0.1:8787/
 ```
@@ -23,7 +26,7 @@ node scripts/install-statusline.mjs --dry-run        # then without --dry-run
 ```
 
 To run without Docker: `npm start` (honours the same env vars; see `node src/server.js --help`).
-To run the tests: `npm test`.
+To run the tests: `npm test`. To back up the history database: `npm run backup` (see [Backup and restore](#backup-and-restore)).
 
 ## Configuration (`usage-dashboard.env`)
 
@@ -53,6 +56,10 @@ To run the tests: `npm test`.
 | `USAGE_DASHBOARD_STATE_FILE` | `$HOME/.claude/usage-dashboard/rate-limits.json` | Capture file written by the status line and read by the dashboard. Compose sets it to the mounted path inside the container. |
 | `CLAUDE_STATUSLINE_MAX_AGE_SECONDS` | `900` | Age after which a capture is labelled **stale** (still shown, as a lower bound, until its window resets). Positive integer. |
 | `CLAUDE_WEEKLY_RESET` | `rolling` | `rolling` (trailing 7 days) or a weekly reset like `mon 00:00` / `thursday 17:30`, in `DASHBOARD_TIME_ZONE`. |
+| `DATA_DIR` | `./data` | Host directory for the history database, mounted **read-write** at `/data/history` (compose only; the only writable path in the container). Gitignored. Create it before the first `docker compose up`. |
+| `USAGE_DASHBOARD_DB_PATH` | `<repo>/data/usage-dashboard.db` | SQLite history file. `off` disables history. Compose sets it to `/data/history/usage-dashboard.db`, so set it only when running outside Docker. |
+| `USAGE_DASHBOARD_BACKUP_DIR` | `~/backups/usage-dashboard` | Destination of `scripts/backup-db.mjs`. |
+| `USAGE_DASHBOARD_BACKUP_KEEP` | `14` | Backups the script keeps; older `usage-dashboard-*.db` files in the destination are deleted. |
 
 Model prices live in `config/pricing.json`, in USD per million tokens. The file is mounted into the container and re-read on every refresh, so you can edit it without rebuilding.
 
@@ -169,6 +176,102 @@ The server runs a refresh every `AUTO_REFRESH_SECONDS` (default 300; `0` turns i
 
 The interval is returned as `autoRefreshSeconds` in `/api/summary`, `/api/total` and `/api/providers/:id`. The page re-fetches the current view (GET only) on the same interval, aimed just after the server's next expected refresh, shows "auto-refresh every 5 min" next to the last-updated time, pauses while the tab is hidden and catches up as soon as it is visible again. A failed background fetch keeps the current view and notes the error in the header.
 
+## History database
+
+Claude Code deletes transcripts older than its `cleanupPeriodDays` (30 days by default), and with them the only record of that usage. Since v0.5 every refresh (startup, **Refresh** and auto) also writes what the dashboard reads to a SQLite database (`node:sqlite`, built into Node, so still no dependencies). The dashboard then shows **stored history merged with the live sources**, so today, 7 days, all time and every breakdown keep counting days whose transcripts are gone.
+
+### What is stored
+
+| Table | Contents | Key |
+| --- | --- | --- |
+| `usage_records` | One row per deduplicated Claude API message: model, timestamp, project dir, session id, input/output/cache-read/cache-write (5m, 1h) tokens, server web searches. No message content. | `message_id` (the scanner's dedupe key) |
+| `web_search_calls` | One row per `web_search` call: timestamp, project dir, session, recorded provider. | `tool_use_id` |
+| `rate_limit_events` | Claude 429 usage-limit rejections (for the "blocked until" line). | `dedupe_key` |
+| `daily_usage` | Per-provider daily rollups: day (in `DASHBOARD_TIME_ZONE`, stored in `time_zone`), model, project/agent, messages, sessions, input/output/cache-write/cache-read/total tokens, searches, API-equivalent or estimated `cost_usd` (`NULL` when unknown), unpriced messages. | `(provider, day, model, project)` |
+| `quota_snapshots` | Quota readings over time: Claude official `/usage` windows (keyed by capture time), Claude plan-limit estimates (session/weekly, stored when they change), Brave probe results (monthly limit, remaining, reset). | `(provider, source, window, observed_at)` |
+| `refresh_runs` | One row per refresh: reason, duration, live vs stored-only record counts, rows written, error. | autoincrement |
+| `schema_migrations`, `meta` | Applied schema versions (also in `PRAGMA user_version`) and `backfill_completed_at`. | |
+
+### How merging works
+
+- **Idempotent ingestion.** Records are upserted on the same ids the transcript scanner deduplicates on, so re-ingesting the same data replaces rows and never double-counts. Only new or changed records are written (an in-memory mirror is diffed, so a steady-state refresh adds about 15 ms here; the first run took about 0.5 s for 43k records in the container).
+- **Live wins, per record.** Each refresh hands the providers the live records plus the stored records the live sources no longer have; for a record present in both, the live copy is used. The merge is per record rather than per day on purpose: a day can still be partly covered by a long-running session that is on disk while its short sessions were deleted, and "live wins for that day" would drop the deleted part. It also makes forked sessions safe: a message replayed into a new file has the same id.
+- **Everything is recomputed from the merged records** with the current pricing table, attribution rules and time zone, exactly as before, so a pricing edit or a `WEB_SEARCH_PROVIDER_HISTORY` change applies to history too, and the numbers match pre-v0.5 output until something is deleted. `daily_usage` is rewritten from the same merged data on each refresh (only changed rows), so it always agrees with the dashboard; it exists for querying and reporting outside the dashboard (see the query below). A provider whose refresh fails keeps its stored rows.
+- **Backfill.** The first run stores everything the current sources hold and records `backfill_completed_at`. Usage from transcripts deleted before that first run cannot be recovered.
+- **Visibility.** `/api/summary` and `/healthz` carry `history` (`enabled`, `ok`, `lastWriteAt`, `lastError`, and in the summary `path`, `schemaVersion`, `backfilledAt`, `counts`). Each provider's `detail.scan.history` says how many records came only from the database (`storedOnlyUsageRecords`, `storedOnlySearchCalls`). The page header shows "history: N records", or "history DB error" in red.
+- **Failure handling.** If the database cannot be opened (e.g. the `DATA_DIR` mount is missing on a read-only container), the server logs it, shows "history DB unavailable" and keeps serving live data. A failed write marks history degraded (`ok: false`, the error per area) but never takes the live numbers down; unwritten records are retried on the next refresh. `/healthz` stays 200 in both cases, since a restart would not fix a full disk.
+- **Schema versions.** Migrations run at startup, each in its own transaction. A database written by a newer version is refused rather than guessed at.
+
+### Querying it
+
+The live file is in WAL mode and, under Docker Desktop, shared with a Linux VM. SQLite's shared-memory WAL index and file locks are not coherent across that boundary, so **do not open the live `data/usage-dashboard.db` from the host while the container runs**: even a reader can checkpoint the WAL and corrupt it. Query a backup instead (or `docker compose exec usage-dashboard node -e …` inside the container):
+
+```sh
+node scripts/backup-db.mjs --dest /tmp/usage-snapshot --keep 1
+sqlite3 /tmp/usage-snapshot/usage-dashboard-*.db \
+  "SELECT substr(day,1,7) AS month, provider, ROUND(SUM(cost_usd),2) AS usd, SUM(total_tokens) AS tokens, SUM(searches) AS searches
+     FROM daily_usage WHERE day <> 'unknown' GROUP BY month, provider ORDER BY month, provider;"
+```
+
+## Backup and restore
+
+### Backup
+
+`scripts/backup-db.mjs` writes a consistent, verified copy to `~/backups/usage-dashboard/usage-dashboard-YYYYMMDD-HHMMSS.db` (UTC) and keeps the newest 14:
+
+```sh
+node scripts/backup-db.mjs                 # or: npm run backup
+node scripts/backup-db.mjs --dest /Volumes/offsite/usage-dashboard --keep 30
+node scripts/backup-db.mjs --help
+```
+
+- **Safe while running.** The copy is made with `VACUUM INTO`, which reads one consistent snapshot while the server keeps writing (a test runs it against an open write transaction). When the `usage-dashboard` container is running, the snapshot is taken **inside** it (`docker exec`, same kernel as the server, see [Querying it](#querying-it)) and streamed out over stdout; otherwise (`npm start`, or the container stopped) the script opens the file itself (`--direct`, `--db`).
+- **Verified.** The copy is switched out of WAL (one self-contained file, mode 0600), opened read-only, and must pass `PRAGMA integrity_check` and have a schema version before it is renamed into place. The script prints the size, day range and row counts (`--json` for machine use). On any failure it exits non-zero, deletes the partial file and rotates nothing.
+- **Rotation** only ever deletes files matching `usage-dashboard-YYYYMMDD-HHMMSS.db` in the destination.
+- Settings come from flags, then the environment, then the repo's `usage-dashboard.env` (`USAGE_DASHBOARD_BACKUP_DIR`, `USAGE_DASHBOARD_BACKUP_KEEP`, `DATA_DIR`).
+
+`~/backups` is on the same machine. To survive losing it, copy the backup directory somewhere else as well (Time Machine, an external disk, a synced folder or another host).
+
+### Scheduling (not installed by default)
+
+Nothing is scheduled for you. A daily launchd job on macOS, saved as `~/Library/LaunchAgents/local.usage-dashboard.backup.plist` and loaded with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.usage-dashboard.backup.plist`; use absolute paths, because launchd's `PATH` contains neither nvm's `node` nor Docker's CLI:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>local.usage-dashboard.backup</string>
+  <key>ProgramArguments</key><array>
+    <string>/opt/homebrew/bin/node</string>
+    <string>/Users/you/repos/usage-dashboard/scripts/backup-db.mjs</string>
+    <string>--docker</string><string>/opt/homebrew/bin/docker</string>
+  </array>
+  <key>StartCalendarInterval</key><dict><key>Hour</key><integer>3</integer><key>Minute</key><integer>15</integer></dict>
+  <key>StandardOutPath</key><string>/Users/you/backups/usage-dashboard/backup.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/backups/usage-dashboard/backup.log</string>
+</dict></plist>
+```
+
+Or with cron (`crontab -e`): `15 3 * * * /opt/homebrew/bin/node ~/repos/usage-dashboard/scripts/backup-db.mjs --docker /opt/homebrew/bin/docker >> ~/backups/usage-dashboard/backup.log 2>&1`. Check with `ls -l ~/backups/usage-dashboard` the next day.
+
+### Restore
+
+Same machine (e.g. a corrupted or deleted database):
+
+```sh
+cd ~/repos/usage-dashboard
+docker compose stop                                    # the server must not have the file open
+mkdir -p ~/backups/usage-dashboard/replaced
+mv data/usage-dashboard.db* ~/backups/usage-dashboard/replaced/ 2>/dev/null   # keep the old file and its -wal/-shm
+cp ~/backups/usage-dashboard/usage-dashboard-YYYYMMDD-HHMMSS.db data/usage-dashboard.db
+docker compose up -d
+curl -s http://127.0.0.1:8787/api/summary | node -e 'process.stdin.on("data",d=>console.log(JSON.parse(d).history))'
+```
+
+Move the `-wal` and `-shm` files away together with the database: an old WAL next to a restored file would be replayed into it. On the next refresh the server merges the restored history with whatever transcripts are on disk and writes back any records the backup was missing, so a slightly old backup loses nothing that is still in the transcripts.
+
+New machine: clone the repo, create `usage-dashboard.env` and the `.env` link as in [Quick start](#quick-start), `mkdir -p data`, copy the backup to `data/usage-dashboard.db`, then `docker compose up -d --build`. Without Docker, point `USAGE_DASHBOARD_DB_PATH` at the copy and run `npm start`.
+
 ## Switching web search between SearXNG and Brave
 
 The OpenClaw gateway and the dashboard are configured separately. Change both.
@@ -197,7 +300,7 @@ If you expose the dashboard on the LAN (`BIND_ADDRESS=0.0.0.0`), add the name or
 
 | Method | Path | Notes |
 | --- | --- | --- |
-| GET, HEAD | `/healthz` | Liveness check. |
+| GET, HEAD | `/healthz` | Liveness check, plus `history { enabled, ok, lastWriteAt, lastError }` (always 200 while the server is up). |
 | GET, HEAD | `/api/summary` | Cached tile summaries. Reads no sources. |
 | GET, HEAD | `/api/providers/:id` | Cached detail payload. |
 | GET, HEAD | `/api/total` | Cached All platforms roll-up: windows, spend and searches per provider per day, per-provider rows. |
@@ -205,19 +308,22 @@ If you expose the dashboard on the LAN (`BIND_ADDRESS=0.0.0.0`), add the name or
 
 HEAD is answered wherever GET is (same status and headers, no body), as for the static files. Any other method on a known route, including `OPTIONS`, gets `405` with an `Allow` header; there is no CORS, so there is nothing for a preflight to negotiate. Unknown `/api/` paths get `404`.
 
-`/api/summary` returns `{ refreshedAt, refreshReason ('startup' | 'refresh' | 'auto'), autoRefreshSeconds, timeZone, range: { today, weekStart }, total, providers[] }`. Each provider summary includes `costKind`, `active` (web search backends) and `windows: { range, metrics, today, last7Days, allTime }`.
+`/api/summary` returns `{ refreshedAt, refreshReason ('startup' | 'refresh' | 'auto'), autoRefreshSeconds, timeZone, range: { today, weekStart }, total, history, providers[] }`. Each provider summary includes `costKind`, `active` (web search backends) and `windows: { range, metrics, today, last7Days, allTime }`.
 
 ## Adding a provider
 
 1. Create `src/providers/<id>/index.js` that exports a factory returning `{ id, name, collect(context) }`.
-2. `collect` returns `{ summary, detail, timeSeries }`. The shapes are documented in `src/dashboard-state.js`. Set `summary.costKind` and return a `timeSeries` per-day series; the server then adds today/7-day/all-time windows and includes the provider in the All platforms total. `context.getTranscripts()` gives the shared, memoized transcript scan.
+2. `collect` returns `{ summary, detail, timeSeries, history? }`. The shapes are documented in `src/dashboard-state.js`. Set `summary.costKind` and return a `timeSeries` per-day series; the server then adds today/7-day/all-time windows and includes the provider in the All platforms total. `context.getTranscripts()` gives the shared, memoized transcript scan, already merged with stored history. Return `history: { rollups, quotaSnapshots }` to have `daily_usage` rows and quota readings stored. A provider with its own non-transcript source needs a ledger table of its own (a migration in `src/history-store.js`) to keep history beyond that source.
 3. Register the provider in `src/server.js`. To customise the breakdown, add a renderer to `DetailRenderers` in `public/app.js`; without one, the detail payload is shown as JSON.
 4. Add tests under `test/` that use synthetic fixtures.
 
 ## Known limitations
 
 - Claude cost assumes standard-tier pricing. Fast mode, batch discounts, data-residency multipliers and other non-standard pricing are not modelled.
-- Only transcripts on this machine are counted. Usage from other machines, claude.ai chat or deleted transcripts is missing.
+- Only transcripts on this machine are counted. Usage from other machines and claude.ai chat is missing, as are transcripts deleted before the history database's first run (v0.5). Later deletions are covered by the [history database](#history-database).
+- History is per machine. Restoring a backup on another machine merges it with that machine's transcripts (records are keyed by message id, so nothing is double-counted), but two machines writing separate databases are not synchronised.
+- The Admin API figures are fetched live and not stored in the history database.
+- Per-day and per-project costs computed from merged history can differ from a pure-live computation in the sixth decimal (≤ $0.000001), because floating-point sums depend on record order. Token, message and search counts are exact.
 - Web search counts only include `web_search` calls that appear in Claude Code transcripts. They miss searches from other harnesses or models and the dashboard's own quota probes. With an unlimited (pay-as-you-go) plan, Brave's headers carry no usage count to cross-check against.
 - Admin API support was tested against mocked responses only; it has not been exercised with a live key.
 - Brave estimates count every Brave-attributed call, including any that OpenClaw answered from its in-process result cache. No Brave results seen so far were marked as cached.

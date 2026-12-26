@@ -1,6 +1,6 @@
 {
   "name": "usage-dashboard",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "Self-hosted usage and spend dashboard for Claude, Brave Search and SearXNG",
   "type": "module",
@@ -9,7 +9,8 @@
   },
   "scripts": {
     "start": "node src/server.js",
-    "test": "node --test test/"
+    "test": "node --test test/",
+    "backup": "node scripts/backup-db.mjs"
   },
   "license": "MIT"
 }
