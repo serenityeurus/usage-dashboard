@@ -35,6 +35,47 @@ export function lastResponseAt(usageRecords) {
   return latestMs == null ? null : new Date(latestMs).toISOString();
 }
 
+// Quota readings for the history database (quota_snapshots). Official windows
+// are keyed by the capture time, so re-reading the same capture adds nothing;
+// estimates are keyed by the refresh time and skipped by the store when unchanged.
+export function quotaHistorySnapshots(quota, now) {
+  const snapshots = [];
+  const official = quota?.official;
+  if (official?.status === 'ok' && official.capturedAt) {
+    for (const [windowKey, window] of Object.entries(official.windows || {})) {
+      snapshots.push({
+        provider: 'claude',
+        source: 'official',
+        window: windowKey,
+        observedAt: official.capturedAt,
+        usedPercent: window.usedPercent,
+        usedUsd: window.usedUsd ?? null,
+        limitValue: window.limitUsd ?? null,
+        limitUnit: window.limitUsd != null ? 'usd' : null,
+        resetsAt: window.resetsAt,
+      });
+    }
+  }
+  for (const windowName of ['session', 'weekly']) {
+    const window = quota?.[windowName];
+    if (!window?.used) continue;
+    snapshots.push({
+      provider: 'claude',
+      source: 'estimate',
+      window: windowName,
+      observedAt: now.toISOString(),
+      usedPercent: window.percent ?? null,
+      usedUsd: window.used.usd ?? null,
+      usedTokens: window.used.tokens ?? null,
+      limitValue: window.limit ?? null,
+      limitUnit: window.limit != null ? quota.metric : null,
+      resetsAt: window.resetAt ?? window.nextDropAt ?? null,
+      payload: { metric: quota.metric, messages: window.used.messages, startAt: window.startAt ?? null, active: window.active ?? null },
+    });
+  }
+  return snapshots;
+}
+
 export function createClaudeProvider({
   pricingFilePath, adminKey, timeZone, fetchImpl, quotaConfig = loadClaudeQuotaConfig({}), fileSystem,
 }) {
@@ -46,7 +87,7 @@ export function createClaudeProvider({
     async collect(context) {
       const pricingTable = await loadPricingTable(pricingFilePath); // re-read so edits apply on refresh
       const transcripts = await context.getTranscripts();
-      const { byDayUnroundedCostUsd, ...aggregate } = aggregateClaudeUsage(transcripts.usageRecords, { pricingTable, timeZone, now: context.now });
+      const { byDayUnroundedCostUsd, dailyRollups, ...aggregate } = aggregateClaudeUsage(transcripts.usageRecords, { pricingTable, timeZone, now: context.now });
       const estimated = estimateClaudeQuota(quotaEntries(transcripts.usageRecords, pricingTable), {
         quotaConfig, now: context.now, timeZone,
       });
@@ -95,6 +136,7 @@ export function createClaudeProvider({
 
       return {
         summary,
+        history: { rollups: dailyRollups, quotaSnapshots: quotaHistorySnapshots(quota, context.now) },
         timeSeries: {
           metrics: ['costUsd', 'tokens', 'messages'],
           byDay: aggregate.byDay.map((row) => ({

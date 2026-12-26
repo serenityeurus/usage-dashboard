@@ -50,6 +50,8 @@ export function aggregateClaudeUsage(usageRecords, { pricingTable, timeZone, now
   let syntheticMessageCount = 0;
   const currentMonth = localMonth(now.toISOString(), timeZone);
   const monthToDate = emptyBucket();
+  // day|model|project -> bucket + session ids, for the history database's daily_usage rollups.
+  const byDayModelProject = new Map();
 
   for (const usageRecord of usageRecords) {
     const priced = priceUsageRecord(pricingTable, usageRecord);
@@ -73,6 +75,15 @@ export function aggregateClaudeUsage(usageRecords, { pricingTable, timeZone, now
     const projectName = friendlyProjectName(usageRecord.projectDir);
     bucketInto(byProject, projectName, usageRecord, priced);
     bucketInto(bySession, usageRecord.sessionId, usageRecord, priced);
+    const rollupKey = `${day}\u001f${usageRecord.model}\u001f${projectName}`;
+    if (!byDayModelProject.has(rollupKey)) {
+      byDayModelProject.set(rollupKey, {
+        day, model: usageRecord.model, project: projectName, bucket: emptyBucket(), sessions: new Set(),
+      });
+    }
+    const rollup = byDayModelProject.get(rollupKey);
+    addToBucket(rollup.bucket, usageRecord, priced);
+    rollup.sessions.add(usageRecord.sessionId);
 
     const meta = sessionMeta.get(usageRecord.sessionId) || {
       project: projectName, firstAt: usageRecord.timestamp, lastAt: usageRecord.timestamp, models: new Set(),
@@ -117,5 +128,20 @@ export function aggregateClaudeUsage(usageRecords, { pricingTable, timeZone, now
     sessionCount: bySession.size,
     unknownModels: [...unknownModels.entries()].map(([model, messageCount]) => ({ model, messageCount })),
     syntheticMessageCount,
+    // Rows for daily_usage (see src/history-store.js); unrounded cost.
+    dailyRollups: [...byDayModelProject.values()].map(({ day, model, project, bucket, sessions }) => ({
+      day,
+      model,
+      project,
+      messages: bucket.messageCount,
+      sessions: sessions.size,
+      input_tokens: bucket.inputTokens,
+      output_tokens: bucket.outputTokens,
+      cache_write_tokens: bucket.cacheWriteTokens,
+      cache_read_tokens: bucket.cacheReadTokens,
+      total_tokens: bucket.totalTokens,
+      cost_usd: bucket.costUsd,
+      unpriced_messages: bucket.unknownCostMessageCount,
+    })),
   };
 }

@@ -47,3 +47,21 @@ export function searchTimeSeries(history) {
     byDay: history.byDay.map((row) => ({ day: row.day, costUsd: row.estimatedUsd, searches: row.count })),
   };
 }
+
+// Rows for the history database's daily_usage table: one per day and agent.
+// costPer1k null means the price is unknown (cost_usd stays NULL).
+export function searchDailyRollups(webSearchCalls, { timeZone, costPer1k }) {
+  const rows = new Map();
+  for (const call of webSearchCalls) {
+    const day = localDay(call.timestamp, timeZone) || 'unknown';
+    const project = friendlyProjectName(call.projectDir);
+    const key = `${day}\u001f${project}`;
+    if (!rows.has(key)) rows.set(key, { day, model: '', project, searches: 0, sessions: new Set() });
+    const row = rows.get(key);
+    row.searches += 1;
+    if (call.sessionId) row.sessions.add(call.sessionId);
+  }
+  return [...rows.values()].map(({ sessions, ...row }) => ({
+    ...row, sessions: sessions.size, cost_usd: costPer1k == null ? null : (row.searches * costPer1k) / 1000,
+  }));
+}

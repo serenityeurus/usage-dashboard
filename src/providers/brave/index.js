@@ -1,6 +1,6 @@
 // Brave Search provider adapter: live quota headers + transcript-derived history.
 import { activeProviderMetrics, resolveActiveWebSearchProvider, selectCallsForProvider } from '../../web-search-attribution.js';
-import { aggregateWebSearchCalls, searchTimeSeries } from '../../web-search-history.js';
+import { aggregateWebSearchCalls, searchDailyRollups, searchTimeSeries } from '../../web-search-history.js';
 import { createQuotaProbe } from './quota.js';
 
 // Each quota probe is a billable Brave query, so decide carefully:
@@ -24,6 +24,28 @@ export function decideQuotaProbe({ mode, active, activeSource = 'configured', pr
   if (mode === 'auto' && !active) return { probe: false, why: 'Brave is not the active web_search provider; probe on request only' };
   if (reason === 'startup' && !probeOnStartup) return { probe: false, why: 'skipped at startup (BRAVE_PROBE_ON_STARTUP=false)' };
   return { probe: true, why: reason };
+}
+
+// A probe result for quota_snapshots, keyed by probedAt (so the cached result
+// re-reported on later refreshes is stored once).
+export function braveQuotaSnapshots(quotaResult) {
+  if (!quotaResult?.probed || !quotaResult.probedAt) return [];
+  const monthly = quotaResult.quota?.monthly;
+  return [{
+    provider: 'brave',
+    source: 'probe',
+    window: 'monthly',
+    observedAt: quotaResult.probedAt,
+    usedTokens: null,
+    usedPercent: monthly && !monthly.unlimited && monthly.limit && quotaResult.quota.monthlyUsed != null ? Math.round((quotaResult.quota.monthlyUsed / monthly.limit) * 1000) / 10 : null,
+    limitValue: monthly ? monthly.limit : null,
+    limitUnit: monthly ? 'requests' : null,
+    resetsAt: monthly?.resetAt ?? null,
+    payload: {
+      ok: quotaResult.ok, httpStatus: quotaResult.httpStatus ?? null, error: quotaResult.error ?? null,
+      unlimited: monthly?.unlimited ?? null, remaining: monthly?.remaining ?? null, used: quotaResult.quota?.monthlyUsed ?? null,
+    },
+  }];
 }
 
 export function createBraveProvider({
@@ -84,6 +106,7 @@ export function createBraveProvider({
           warnings,
         },
         timeSeries: searchTimeSeries(history),
+        history: { rollups: searchDailyRollups(calls, { timeZone, costPer1k }), quotaSnapshots: braveQuotaSnapshots(quotaResult) },
         detail: {
           costLabel: 'Estimated spend',
           costNote: `Search count × $${costPer1k} per 1,000 requests, minus a $${monthlyCreditUsd} monthly credit `

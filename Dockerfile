@@ -11,6 +11,8 @@ COPY package.json ./
 COPY src ./src
 COPY public ./public
 COPY config ./config
+# scripts/backup-db.mjs runs in the container (docker exec) to snapshot the history DB.
+COPY scripts ./scripts
 # Host checkouts may have restrictive modes (umask 077); make the app world-readable
 # but not writable so the unprivileged user can run it without owning it.
 RUN chmod -R a+rX,go-w /app

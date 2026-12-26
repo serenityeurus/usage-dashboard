@@ -6,7 +6,7 @@
 // the time series has no costUsd metric and this provider adds nothing to any
 // spend figure; it only adds to "Searches (all providers)".
 import { selectCallsForProvider, WebSearchProviderIds } from '../../web-search-attribution.js';
-import { aggregateWebSearchCalls } from '../../web-search-history.js';
+import { aggregateWebSearchCalls, searchDailyRollups } from '../../web-search-history.js';
 
 const isUnmodelledProvider = (provider) => !WebSearchProviderIds.includes(provider);
 
@@ -39,6 +39,7 @@ export function createOtherWebSearchProvider({ timeZone, attributionOptions = {}
           ],
           warnings: [],
         },
+        history: { rollups: searchDailyRollups(calls, { timeZone, costPer1k: null }) },
         timeSeries: {
           metrics: ['searches'],
           byDay: history.byDay.map((row) => ({ day: row.day, searches: row.count })),

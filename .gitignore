@@ -4,6 +4,9 @@ usage-dashboard.env
 *.env
 !usage-dashboard.example.env
 
+# history database (DATA_DIR) and its WAL files
+data/
+
 # dependencies / build
 node_modules/
 
